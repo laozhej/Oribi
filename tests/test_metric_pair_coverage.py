@@ -1,0 +1,94 @@
+import json
+import sqlite3
+from contextlib import closing
+
+import pandas as pd
+import pytest
+
+from oribi import ProfileOptions, inspect
+
+
+def _metric(context, name):
+    return next(metric for metric in context.metrics if metric.name == name)
+
+
+def _evaluate(frame, sql):
+    with closing(sqlite3.connect(":memory:")) as db:
+        frame.to_sql("dataset", db, index=False)
+        query = sql if sql.startswith("WITH ") else f"SELECT {sql} FROM dataset"
+        return db.execute(query).fetchone()[0]
+
+
+@pytest.mark.parametrize("kind", ["revenue_per_unit", "profit_margin"])
+@pytest.mark.parametrize("options", [
+    ProfileOptions(),
+    ProfileOptions(max_exact_rows=4, max_relationship_columns=2),
+    ProfileOptions(max_relationships=0),
+])
+def test_disjoint_row_level_measures_withhold_ratio_but_keep_totals(kind, options):
+    names = ("revenue", "quantity") if kind == "revenue_per_unit" else ("profit", "revenue")
+    frame = pd.DataFrame({names[0]: [10.0, 20.0, None, None], names[1]: [None, None, 2.0, 4.0]})
+    context = inspect(frame, options=options)
+
+    assert not any(metric.name == kind for metric in context.metrics)
+    assert _evaluate(frame, _metric(context, f"total_{names[0]}").sql) == 30.0
+    assert _evaluate(frame, _metric(context, f"total_{names[1]}").sql) == 6.0
+    assert kind not in {metric["name"] for metric in json.loads(context.to_json())["metrics"]}
+
+
+@pytest.mark.parametrize(
+    ("quantity", "paired_count", "expected"),
+    [([2.0, 4.0, 6.0, 8.0], 4, 5.0), ([2.0, None, None, 8.0], 2, 10.0)],
+    ids=["fully-paired", "partially-paired"],
+)
+def test_observed_measure_pair_coverage_keeps_aggregate_sql(quantity, paired_count, expected):
+    frame = pd.DataFrame({"revenue": [10.0, 20.0, 30.0, 40.0], "quantity": quantity})
+    context = inspect(frame)
+    ratio = _metric(context, "revenue_per_unit")
+
+    assert ratio.sql == "SUM(revenue) / NULLIF(SUM(quantity), 0)"
+    assert _evaluate(frame, ratio.sql) == expected
+    coverage = next(e for e in ratio.evidence if e.code == "measure_pair_coverage")
+    assert coverage.details["paired_row_count"] == paired_count
+    assert coverage.details["row_count"] == 4
+    assert not any(e.code == "measure_pair_coverage_unavailable" for e in ratio.evidence)
+    assert inspect(frame.iloc[:, ::-1]).metrics == context.metrics
+
+
+@pytest.mark.parametrize("options", [
+    ProfileOptions(max_exact_rows=3),
+    ProfileOptions(max_relationship_columns=0),
+    ProfileOptions(max_relationship_columns=1),
+])
+def test_skipped_measure_pair_check_is_not_reported_as_zero_overlap(options):
+    frame = pd.DataFrame({"revenue": [10.0, 20.0, None, None], "quantity": [None, None, 2.0, 4.0]})
+    context = inspect(frame, options=options)
+    ratio = _metric(context, "revenue_per_unit")
+
+    assert _evaluate(frame, ratio.sql) == 5.0
+    assert any(e.code == "measure_pair_coverage_unavailable" for e in ratio.evidence)
+    assert not any(e.code == "measure_pair_coverage" for e in ratio.evidence)
+    caveat = next(c for c in ratio.caveats if "Paired observation coverage" in c)
+    assert "was not checked" in caveat
+    for budget in [*range(100, 1601, 100), 8000]:
+        report = context.to_context(max_chars=budget)
+        assert len(report) <= budget
+        lines = [line for line in report.splitlines() if line.startswith("- revenue_per_unit ")]
+        if lines:
+            assert caveat in lines[0]
+        if budget == 8000:
+            assert lines
+
+
+def test_complementary_rows_at_shared_entity_grain_keep_deduplicated_ratio():
+    frame = pd.DataFrame({
+        "order_id": [1] * 4 + [2] * 4,
+        "revenue": [10.0, 10.0, None, None, 20.0, 20.0, None, None],
+        "quantity": [None, None, 2.0, 2.0, None, None, 4.0, 4.0],
+    })
+    assert not frame[["revenue", "quantity"]].notna().all(axis=1).any()
+    ratio = _metric(inspect(frame), "revenue_per_unit")
+    assert "GROUP BY order_id" in ratio.sql
+    assert _evaluate(frame, ratio.sql) == 5.0
+    assert any(e.code == "measure_constant_per_entity" for e in ratio.evidence)
+    assert not any(e.code.startswith("measure_pair_coverage") for e in ratio.evidence)

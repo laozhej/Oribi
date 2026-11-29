@@ -1066,7 +1066,8 @@ def _build_measure_ratio(
     unverified_measures: Mapping[str, str],
     row_count: int,
     has_duplicate_rows: bool,
-) -> _Candidate:
+    paired_row_count: int | None,
+) -> _Candidate | None:
     confidence = _pair_measure_confidence(numerator, denominator, row_count)
     evidence_list = [
         Evidence(
@@ -1092,12 +1093,28 @@ def _build_measure_ratio(
     num_sql = _sql_col(numerator.name)
     den_sql = _sql_col(denominator.name)
     if num_det is None and den_det is None:
+        if paired_row_count == 0:
+            # No row-level evidence connects these two observed populations.
+            return None
         sql = f"{_sql_sum_numerator(numerator)} / NULLIF(SUM({den_sql}), 0)"
         ratio_caveats = [
             _unchecked_grain_caveat(m_col, skip_reason)
             for m_col in (numerator, denominator)
             if (skip_reason := unverified_measures.get(m_col.name)) is not None
         ]
+        if paired_row_count is None:
+            caveat = (
+                f"Paired observation coverage for {numerator.name} and {denominator.name} "
+                "was not checked; verify that the measures describe overlapping populations."
+            )
+            evidence_list.append(Evidence("measure_pair_coverage_unavailable", caveat))
+            ratio_caveats.append(caveat)
+        else:
+            evidence_list.append(Evidence(
+                "measure_pair_coverage",
+                f"Both measures are observed together on {paired_row_count} of {row_count} rows",
+                {"paired_row_count": paired_row_count, "row_count": row_count},
+            ))
         caveats = _merge_caveats(base_caveats, *ratio_caveats)
     elif num_det is not None and den_det is not None and num_det.name == den_det.name:
         alias = _cte_alias("per", num_det.name)
@@ -1186,6 +1203,7 @@ def _infer_measure_ratios(
     unverified_measures: Mapping[str, str],
     row_count: int,
     has_duplicate_rows: bool,
+    paired_row_counts: Mapping[frozenset[str], int],
 ) -> list[_Candidate]:
     revenue_cols = sorted(
         (
@@ -1204,7 +1222,7 @@ def _infer_measure_ratios(
 
     rev_col = revenue_cols[0]
     rev_token = "revenue" if "revenue" in column_name_words(rev_col.name) else "sales"
-    results: list[_Candidate] = []
+    results: list[_Candidate | None] = []
 
     profit_cols = sorted(
         (col for col in additive_measures if "profit" in column_name_words(col.name)),
@@ -1228,6 +1246,7 @@ def _infer_measure_ratios(
                 unverified_measures=unverified_measures,
                 row_count=row_count,
                 has_duplicate_rows=has_duplicate_rows,
+                paired_row_count=paired_row_counts.get(frozenset((prof_col.name, rev_col.name))),
             )
         )
 
@@ -1257,10 +1276,11 @@ def _infer_measure_ratios(
                 unverified_measures=unverified_measures,
                 row_count=row_count,
                 has_duplicate_rows=has_duplicate_rows,
+                paired_row_count=paired_row_counts.get(frozenset((rev_col.name, qty_col.name))),
             )
         )
 
-    return results
+    return [candidate for candidate in results if candidate is not None]
 
 
 def infer_metrics(
@@ -1277,6 +1297,7 @@ def infer_metrics(
     metric_grain_skip_reason: str | None = None,
     unchecked_measures: Sequence[tuple[str, str]] = (),
     has_unsupported_repeating_id: bool = False,
+    measure_pair_counts: Sequence[tuple[str, str, int]] = (),
 ) -> tuple[MetricDefinition, ...]:
     """Infer conservative, evidence-backed analytical metric definitions.
 
@@ -1403,6 +1424,7 @@ def infer_metrics(
             unverified_measures=unverified_measures,
             row_count=row_count,
             has_duplicate_rows=has_duplicate_rows,
+            paired_row_counts={frozenset((left, right)): count for left, right, count in measure_pair_counts},
         ),
     ]
     if not candidates:

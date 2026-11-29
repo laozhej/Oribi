@@ -3,6 +3,7 @@
 import math
 from collections.abc import Sequence
 from functools import cache
+from itertools import combinations
 from typing import NamedTuple
 
 import pandas as pd
@@ -536,6 +537,7 @@ class MetricGrainFacts(NamedTuple):
     partially_covered_measures: frozenset[str] = frozenset()
     skip_reason: str | None = None
     unchecked_measures: tuple[tuple[str, str], ...] = ()
+    measure_pair_counts: tuple[tuple[str, str, int], ...] = ()
 
 
 def detect_metric_grain_facts(
@@ -550,7 +552,9 @@ def detect_metric_grain_facts(
 
     Also returns the names of measures that repeat under an incomplete
     determinant, so losing the determinant cannot trigger a raw sum, along
-    with any scan skip reason or per-measure support limits.
+    with any scan skip reason or per-measure support limits. Pair counts record
+    joint observations among the bounded additive measures; absent pairs were
+    not checked, rather than observed to have zero overlap.
     """
     row_count = len(frame)
     if row_count == 0:
@@ -587,6 +591,19 @@ def detect_metric_grain_facts(
         key=lambda col: col.name,
     )
     additive_measures = all_additive_measures[:max_columns]
+
+    # Cache one presence mask per selected measure rather than rebuilding it
+    # for each pair. The same row and column limits bound this observation scan.
+    measure_presence: dict[str, pd.Series] = {}
+    for col in additive_measures:
+        try:
+            measure_presence[col.name] = frame[col.name].notna()
+        except (TypeError, ValueError):
+            continue
+    measure_pair_counts = tuple(
+        (left, right, int((measure_presence[left] & measure_presence[right]).sum()))
+        for left, right in combinations(measure_presence, 2)
+    )
 
     unchecked_measures: dict[str, str] = {}
     skipped_repeating_ids = any(
@@ -677,4 +694,5 @@ def detect_metric_grain_facts(
         frozenset(partially_covered_measures),
         None,
         tuple(sorted(unchecked_measures.items())),
+        measure_pair_counts,
     )

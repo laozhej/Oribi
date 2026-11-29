@@ -299,6 +299,7 @@ def _metric_lines(context: Any) -> list[_ContextLine]:
             c == dedup_caveat
             or "was not checked for repeated higher-grain values" in c
             or "could not be checked for repeated higher-grain values" in c
+            or c.startswith("Paired observation coverage for ")
         )]
         for caveat in required_caveats:
             line += f" · Caveat: {caveat}"

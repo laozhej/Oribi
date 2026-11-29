@@ -6,6 +6,8 @@ All notable changes to Oribi are recorded here.
 
 ### Fixed
 
+- Withhold row-level measure ratios with no paired observations, preserve standalone totals, and distinguish skipped pair checks from measured zero overlap. (#240)
+
 - Preserve finite sample standard deviation when squaring extreme floating-point deviations overflows or underflows. (#221)
 
 - Show metric SQL in Markdown reports as code, verbatim, so quoted identifiers containing newlines, quotes, or Markdown characters are not rewritten; SQL that Markdown cannot preserve points to the canonical metric SQL instead. (#236)
