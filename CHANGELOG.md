@@ -4,6 +4,10 @@ All notable changes to Oribi are recorded here.
 
 ## Unreleased
 
+### Performance
+
+- Evaluate fixed temporal cadence with vectorized, overflow-checked differences and exact native-unit integer arithmetic, preserving gap evidence and local daily calendar handling. (#263)
+
 ### Fixed
 
 - Withhold additive totals for power-factor columns and qualify simple averages as descriptive interval means. (#258)
