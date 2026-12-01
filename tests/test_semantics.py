@@ -1,6 +1,35 @@
+import pandas as pd
 import pytest
 
 from oribi import ProfileOptions, inspect
+
+
+@pytest.mark.parametrize("name", ["pickup_date", "pickup_date_id", "pickupDateID", "pickup_date_key"])
+@pytest.mark.parametrize("nullable", [False, True])
+def test_python_date_values_keep_temporal_role_under_identifier_names(name, nullable):
+    from datetime import date
+
+    values = [date(2023, 1, 1), date(2022, 12, 31), date(2022, 10, 24), date(2022, 10, 25)]
+    frame = pd.DataFrame({name: pd.Series(values + ([None] if nullable else []), dtype=object)})
+    context = inspect(frame)
+    column = context.get_column(name)
+    assert column.semantic.role == "temporal"
+    assert "temporal_object_values" in {item.code for item in column.semantic.evidence}
+    assert column.dtype == "object"
+    assert frame[name].dtype == object
+    assert column.statistics.missing_count == int(nullable)
+    assert not any(key.kind == "single" for key in context.candidate_keys)
+
+
+def test_native_datetime_and_integer_ids_keep_their_roles():
+    frame = pd.DataFrame({
+        "pickup_date_id": pd.date_range("2023-01-01", periods=4),
+        "trip_id": [101, 102, 103, 104],
+    })
+    context = inspect(frame)
+    assert context.get_column("pickup_date_id").semantic.role == "temporal"
+    assert context.get_column("trip_id").semantic.role == "identifier"
+    assert [key.columns for key in context.candidate_keys if key.kind == "single"] == [("trip_id",)]
 
 
 def test_roles_have_evidence(sales_frame):

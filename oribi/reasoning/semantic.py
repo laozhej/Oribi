@@ -55,8 +55,11 @@ def infer_semantic(
     negative_count = getattr(stats, "negative_count", 0) or 0
     std = getattr(stats, "standard_deviation", None)
     has_dispersion = std is not None and std > 0
-    # A native datetime dtype establishes the role even when the name resembles an ID.
-    words = [] if logical_type == "temporal" else column_name_words(name)
+    # Native datetimes and observed date/datetime objects outweigh ID-like names.
+    strong_temporal = logical_type == "temporal" or (
+        date_evidence is not None and date_evidence.code == "temporal_object_values"
+    )
+    words = [] if strong_temporal else column_name_words(name)
     tokens = set(words)
     explicit_identifier_name = "id" in tokens or (len(words) >= 2 and words[-1] == "key")
     code_name = len(words) >= 2 and words[-1] == "code"
