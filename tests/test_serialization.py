@@ -291,6 +291,37 @@ def test_inspect_snapshots_mutable_top_values(new_value, mutate):
     assert context.to_context(include_values=True) == compact_before
 
 
+@pytest.mark.parametrize("container", ["direct", "list", "tuple"])
+@pytest.mark.parametrize("dtype", ["int64", "float64", "bool"])
+def test_numeric_array_samples_are_detached_from_source_cells(container, dtype):
+    vector = np.array([1, 0], dtype=dtype)
+    value = vector if container == "direct" else [vector, 7] if container == "list" else (vector, 7)
+    frame = pd.DataFrame({"signal": [value, value], "count": [7, 7]})
+    context = inspect(frame)
+    sampled, frequency = context.get_column("signal").statistics.top_values[0]
+    local_vector = sampled if container == "direct" else sampled[0]
+    before = context.to_dict(include_values=True)
+    json_before = context.to_json(include_values=True)
+
+    vector[0] = 0
+
+    np.testing.assert_array_equal(local_vector, np.array([1, 0], dtype=dtype))
+    assert local_vector.dtype == vector.dtype
+    assert not np.shares_memory(local_vector, vector)
+    assert frequency == 2
+    assert context.get_column("count").statistics.top_values == ((7, 2),)
+    assert context.to_dict(include_values=True) == before
+    assert context.to_json(include_values=True) == json_before
+
+
+def test_snapshot_preserves_shared_numeric_vector_identity():
+    vector = np.array([1, 2])
+    context = inspect(pd.DataFrame({"signal": [[vector, vector]]}))
+    sampled, _ = context.get_column("signal").statistics.top_values[0]
+    assert sampled[0] is sampled[1]
+    assert sampled[0] is not vector
+
+
 def test_snapshot_detaches_mutable_values_inside_tuple_samples():
     from oribi.profiling.columns import _snapshot_top_value
 

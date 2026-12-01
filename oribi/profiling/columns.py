@@ -11,6 +11,7 @@ from sys import float_info
 from typing import Any, cast
 from zoneinfo import ZoneInfo
 
+import numpy as np
 import pandas as pd
 
 from ..models.profile import StatisticsContext
@@ -18,8 +19,13 @@ from .observations import ColumnObservation
 
 
 def _snapshot_top_value(value: Any, copies: dict[int, Any]) -> Any:
-    """Copy built-in list, dict and tuple values without copying arbitrary objects."""
+    """Detach built-in containers and numeric arrays without copying arbitrary objects."""
     kind = type(value)
+    if kind is np.ndarray and value.dtype.kind in "biufc":
+        identity = id(value)
+        if identity not in copies:
+            copies[identity] = value.copy()
+        return copies[identity]
     if kind is tuple:
         # A tuple is immutable but can hold a mutable list or dict; rebuild it
         # with each item detached so a later edit to the source cannot reach
