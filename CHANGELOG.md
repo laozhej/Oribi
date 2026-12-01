@@ -16,6 +16,8 @@ All notable changes to Oribi are recorded here.
 
 - Preserve temporal roles for Python date objects under ID-like column names without changing object storage or creating entity keys. (#273)
 
+- Preserve numeric matrix samples as nested lists in opt-in dictionary and JSON exports, including single-element matrices and non-finite values normalized to null. (#274)
+
 - Withhold temporal-gap warnings when repeated event timestamps dominate cadence evidence, while keeping shared-gap detection for aligned panels. (#261)
 
 - Prefer an independently unique native timestamp over redundant timestamp composites when estimating grain, while retaining the composite candidates for diagnostics. (#260)

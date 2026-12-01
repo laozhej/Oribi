@@ -879,6 +879,21 @@ def test_structured_samples_preserve_numeric_vector_shape(sample, expected):
     assert _strict_json_loads(context.to_json()) == context.to_dict()
 
 
+@pytest.mark.parametrize("sample,expected", [
+    ([np.array([[1, 2], [3, 4]]), np.array([[7]])], [[[1, 2], [3, 4]], [[7]]]),
+    (np.array([[np.nan, np.inf], [-np.inf, 1.5]]), [[None, None], [None, 1.5]]),
+    (np.empty((2, 0), dtype=float), [[], []]),
+    (np.array([[2**64 - 1]], dtype=np.uint64), [[2**64 - 1]]),
+])
+def test_structured_samples_preserve_numeric_matrix_shape(sample, expected):
+    context = inspect(pd.DataFrame({"payload": [sample]}))
+    exported = context.to_dict(include_values=True)
+    assert exported["columns"][0]["statistics"]["top_values"] == [[expected, 1]]
+    assert _strict_json_loads(context.to_json(include_values=True)) == exported
+    assert context.to_dict()["columns"][0]["statistics"]["top_values"] == []
+    assert _strict_json_loads(context.to_json()) == context.to_dict()
+
+
 def test_structured_exports_handle_numpy_longdouble_index_name():
     index = pd.Index(["a", "b", "c"], name=np.longdouble("1.25"))
     context = inspect(pd.DataFrame({"amount": [1, 2, 3]}, index=index))
