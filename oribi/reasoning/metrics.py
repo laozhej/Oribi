@@ -200,6 +200,9 @@ _NON_VALUE_MEASURE_TOKENS = {
     "items",
     "count",
     "price",
+    # Refunds describe a separate component rather than the order's sales value.
+    "refund",
+    "refunds",
     # Freight and shipping charges are order components, not generic order value.
     "freight",
     "shipping",

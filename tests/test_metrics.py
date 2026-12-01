@@ -126,6 +126,35 @@ def test_freight_only_value_is_named_per_order_not_average_order_value(measure):
     assert f"{measure}_per_order" in context.to_context(max_chars=20000)
 
 
+@pytest.mark.parametrize("measure", ["refund_amount", "refunds_total"])
+def test_refund_only_metrics_keep_component_names_and_totals(measure):
+    frame = pd.DataFrame({"order_id": [101, 102, 103], measure: [0.0, 10.0, 15.0]})
+    context = inspect(frame)
+    _assert_no_generic_order_value(context)
+    metric = _metric(context, f"{measure}_per_order")
+    assert metric.kind == "measure_per_entity"
+    assert metric.label == f"{measure.replace('_', ' ').capitalize()} per order"
+    assert metric.sql == f"SUM({measure}) / NULLIF(COUNT(DISTINCT order_id), 0)"
+    assert _eval_sql(frame, metric.sql) == pytest.approx(25 / 3)
+    assert _eval_sql(frame, _metric(context, f"total_{measure}").sql) == 25
+    assert f"{measure}_per_order" in context.to_context(max_chars=20000)
+
+
+@pytest.mark.parametrize("include_refunds", [False, True])
+def test_revenue_keeps_average_order_value_with_or_without_refunds(include_refunds):
+    frame = pd.DataFrame({"order_id": [101, 102, 103], "revenue": [100.0, 120.0, 150.0]})
+    if include_refunds:
+        frame["refund_amount"] = [0.0, 10.0, 15.0]
+    context = inspect(frame)
+    metric = _metric(context, "average_order_value")
+    assert metric.columns == ("revenue", "order_id")
+    assert metric.sql == "SUM(revenue) / NULLIF(COUNT(DISTINCT order_id), 0)"
+    assert _eval_sql(frame, metric.sql) == pytest.approx(370 / 3)
+    if include_refunds:
+        assert _metric(context, "refund_amount_per_order").columns == ("refund_amount", "order_id")
+        assert _eval_sql(frame, _metric(context, "total_refund_amount").sql) == 25
+
+
 def test_price_plus_freight_items_keep_component_specific_per_order_metrics():
     frame = pd.DataFrame(
         {
