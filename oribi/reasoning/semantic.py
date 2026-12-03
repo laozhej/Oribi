@@ -18,6 +18,15 @@ _LABEL_NAME_TOKENS = {
 }
 _SUBJECT_NAME_TOKENS = _MEASURE_NAME_TOKENS | _LABEL_NAME_TOKENS
 _RANK_NAME_TOKENS = {"rank", "ranks", "ranking", "percentile", "percentiles", "quantile", "quantiles", "decile", "deciles"}
+_SUMMARY_SUBJECTS = _MEASURE_NAME_TOKENS | {
+    "age", "distance", "duration", "height", "income", "latency", "length", "score",
+    "size", "speed", "temperature", "time", "value", "weight", "group",
+}
+_SUMMARY_NAMES = {
+    "avg": "mean", "average": "mean", "mean": "mean", "median": "median",
+    "minimum": "min", "min": "min", "maximum": "max", "max": "max",
+}
+_PERCENTILE_LEVEL = r"(?:100|[1-9]?[0-9])"
 _SOFT_IDENTIFIER_SUFFIX_TOKENS = {"no", "num", "number"}
 _CAMEL_BOUNDARY_UPPER = re.compile(r"([A-Z]+)([A-Z][a-z])")
 _CAMEL_BOUNDARY_LOWER = re.compile(r"([a-z0-9])([A-Z])")
@@ -34,6 +43,34 @@ def column_name_words(name: str) -> list[str]:
     return _NAME_WORD.findall(normalized)
 
 
+def _named_summary_statistic(subject: list[str], quantitative_values: bool) -> str | None:
+    if len(subject) < 2 or (_SUMMARY_SUBJECTS.isdisjoint(subject) and not quantitative_values):
+        return None
+    if not _LABEL_NAME_TOKENS.isdisjoint(subject) or {"above", "below", "versus", "vs"}.intersection(subject):
+        return None
+    if not (_RANK_NAME_TOKENS - {"percentile"}).isdisjoint(subject):
+        return None
+    if "percentile" in subject:
+        # An unqualified amount_percentile may be a row's rank. A fixed
+        # level in 95th_percentile_latency describes a value at that rank.
+        index = subject.index("percentile")
+        neighbors = subject[max(0, index - 1):index] + subject[index + 1:index + 2]
+        if not any(re.fullmatch(_PERCENTILE_LEVEL + "(?:st|nd|rd|th)?", w) for w in neighbors):
+            return None
+    # A trailing min on a duration can specify minutes. A monetary subject
+    # in income_min supports the conventional minimum aggregation suffix.
+    minute_unit = _SUMMARY_SUBJECTS.isdisjoint(subject) or not {
+        "duration", "elapsed", "interval", "latency", "time", "wait",
+    }.isdisjoint(subject)
+    kinds = {
+        _SUMMARY_NAMES[word] for i, word in enumerate(subject) if word in _SUMMARY_NAMES
+        and (word != "min" or i == 0 or not minute_unit)
+    }
+    if "percentile" in subject or any(re.fullmatch("p" + _PERCENTILE_LEVEL, word) for word in subject):
+        kinds.add("percentile")
+    return kinds.pop() if len(kinds) == 1 else None
+
+
 def infer_semantic(
     name: str,
     logical_type: str,
@@ -45,6 +82,7 @@ def infer_semantic(
     is_decimal: bool = False,
     is_float: bool = False,
     date_evidence: Evidence | None = None,
+    declared_statistic: object = None,
 ) -> SemanticContext:
     # Decimal values support the same measure heuristics as native floats.
     is_float = is_float or is_decimal
@@ -67,6 +105,22 @@ def infer_semantic(
     # Label a measure by its subject, before any grouping qualifier such as
     # "by category". A leading qualifier in "category revenue" can describe the measure.
     subject = words[:words.index("by")] if "by" in tokens else words
+    if logical_type == "numeric" and distinct:
+        declared = isinstance(declared_statistic, str) and declared_statistic in {
+            "mean", "median", "percentile", "min", "max",
+        }
+        statistic = None
+        if declared:
+            statistic = declared_statistic
+        elif not (explicit_identifier_name or code_name or soft_identifier_name):
+            statistic = _named_summary_statistic(subject, has_fractional_values or has_dispersion)
+        if statistic:
+            source = "Source metadata identifies" if declared else "The column name suggests"
+            return SemanticContext("measure", .90 if declared else .72, (
+                Evidence("summary_statistic", f"{source} a group {statistic}.",
+                         {"statistic": statistic, "declared": declared}),
+                Evidence("numeric_type", "Observed values are numeric"),
+            ))
     subject_kind = None
     for word in reversed(subject):
         if word in _SUBJECT_NAME_TOKENS:

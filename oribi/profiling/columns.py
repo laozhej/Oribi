@@ -262,6 +262,7 @@ def profile_column(
             # the finite subset so no warning is raised; infinities are simply
             # excluded rather than turning the whole statistic into NaN.
             finite = numeric[numeric.map(math.isfinite)]
+            obs.finite_count = len(finite)
             # Reductions run in float64: narrow dtypes overflow on intermediate
             # values. Squaring a float16 deviation from a large mean, or
             # interpolating between float16 quantiles, can yield inf/NaN even

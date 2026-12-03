@@ -28,7 +28,10 @@ def _is_temperature_reading(words: list[str]) -> bool:
     return end > 0 and words[end - 1] in _TEMPERATURE_TOKENS
 
 
-def reason_column(name: str, logical_type: str, semantic: SemanticContext, stats: StatisticsContext, row_count: int) -> tuple[tuple[Recommendation, ...], tuple[Warning, ...]]:
+def reason_column(
+    name: str, logical_type: str, semantic: SemanticContext, stats: StatisticsContext, row_count: int,
+    *, summary_guidance: tuple[Recommendation, ...] = (),
+) -> tuple[tuple[Recommendation, ...], tuple[Warning, ...]]:
     """Build guidance with name-based qualifications for derived measures and balance snapshots."""
     recommendations: list[Recommendation] = []
     warnings: list[Warning] = []
@@ -55,8 +58,11 @@ def reason_column(name: str, logical_type: str, semantic: SemanticContext, stats
         power_factor_hint = ("power", "factor") in pairs
         coordinate_axis_hint = bool(words) and words[-1] in _COORDINATE_AXIS_TOKENS
         temperature_hint = _is_temperature_reading(words)
-        if (
+        if summary_guidance:
+            recommendations.extend(summary_guidance)
+        elif (
             power_factor_hint
+            or words == ["mean"]
             or "%" in name
             or not _NON_ADDITIVE_TOKENS.isdisjoint(words)
             or not _NON_ADDITIVE_TOKEN_PAIRS.isdisjoint(pairs)
@@ -89,9 +95,10 @@ def reason_column(name: str, logical_type: str, semantic: SemanticContext, stats
         else:
             recommendations.append(Recommendation("SUM", "recommended", "SUM is a reasonable starting point for additive quantities to measure total volume across observations.", semantic.evidence))
             recommendations.append(Recommendation("MEAN", "recommended", "MEAN is a reasonable starting point for estimating typical values across observations when the distribution is relatively symmetric.", semantic.evidence))
-        recommendations.append(Recommendation("MEDIAN", "useful", "MEDIAN is useful for central tendency, especially when the distribution may be skewed or contain extreme values.", semantic.evidence))
-        recommendations.append(Recommendation("MIN", "valid", "MIN is valid for observing lower bounds across observations.", semantic.evidence))
-        recommendations.append(Recommendation("MAX", "valid", "MAX is valid for observing upper bounds across observations.", semantic.evidence))
+        if not summary_guidance:
+            recommendations.append(Recommendation("MEDIAN", "useful", "MEDIAN is useful for central tendency, especially when the distribution may be skewed or contain extreme values.", semantic.evidence))
+            recommendations.append(Recommendation("MIN", "valid", "MIN is valid for observing lower bounds across observations.", semantic.evidence))
+            recommendations.append(Recommendation("MAX", "valid", "MAX is valid for observing upper bounds across observations.", semantic.evidence))
         if stats.skewness is not None and abs(stats.skewness) >= 2:
             tail = "small values" if stats.skewness < 0 else "large values"
             warnings.append(Warning(
@@ -101,7 +108,8 @@ def reason_column(name: str, logical_type: str, semantic: SemanticContext, stats
                 f"{name} has skewness {stats.skewness:.2f}.",
                 (Evidence("skewness", "Observed distribution is strongly skewed", {"skewness": stats.skewness}),),
                 f"The mean may be sensitive to a small number of {tail}.",
-                "Consider reporting the median alongside the mean.",
+                "Describe the skew across the reported groups." if summary_guidance
+                else "Consider reporting the median alongside the mean.",
             ))
         if stats.negative_count and not (coordinate_axis_hint or temperature_hint):
             warnings.append(Warning("negative_measure_values", "low", f"Negative values in {name}", f"{stats.negative_count} negative values were observed in likely measure {name}.", (Evidence("negative_count", f"{stats.negative_count} values are below zero", {"negative_count": stats.negative_count}),), "Negative values may represent refunds, reversals, or data issues.", "Check domain meaning before filtering negative values."))

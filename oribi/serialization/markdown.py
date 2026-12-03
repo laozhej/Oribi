@@ -356,7 +356,7 @@ def to_markdown(context: Any, *, include_values: bool = False) -> str:
             aggregations, col.semantic.role
         )
         lines.append(
-            f"- Recommended aggregations: {operations}{conditions}"
+            f"- Recommended aggregations: {operations}{_md(conditions)}"
         )
 
         useful = [

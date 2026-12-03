@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Mapping, Sequence
+from numbers import Integral, Real
 
 from ..models.context import ColumnContext
 from ..models.evidence import Evidence, GrainContext, MetricDefinition, RelationshipContext
@@ -260,11 +262,111 @@ def _is_float_column(col: ColumnContext) -> bool:
     return any(e.code == "floating_point_type" for e in col.semantic.evidence)
 
 
+def _is_decimal_column(col: ColumnContext) -> bool:
+    dtype_lower = col.dtype.lower()
+    if "decimal" in dtype_lower:
+        return True
+    return any(e.code == "decimal_values" for e in col.semantic.evidence)
+
+
 def _sql_sum_numerator(col: ColumnContext) -> str:
     sql_name = _sql_col(col.name)
     if _is_float_column(col):
         return f"SUM({sql_name})"
     return f"1.0 * SUM({sql_name})"
+
+
+_FLOAT64_EXACT_INT_LIMIT = 1 << 53
+
+
+def _bound_as_exact_int(bound: object) -> int | None:
+    """Convert an observed numeric bound into a conservative exact integer."""
+    if isinstance(bound, Integral) and not isinstance(bound, bool):
+        return int(bound)
+    if isinstance(bound, Real) and not isinstance(bound, bool):
+        val = float(bound)
+        if not math.isfinite(val):
+            return None
+        if val >= _FLOAT64_EXACT_INT_LIMIT:
+            return _FLOAT64_EXACT_INT_LIMIT
+        if val <= -_FLOAT64_EXACT_INT_LIMIT:
+            return -_FLOAT64_EXACT_INT_LIMIT
+        return math.ceil(val) if val > 0 else math.floor(val)
+    return None
+
+
+def _large_integer_promotion_caveat(
+    col: ColumnContext,
+    *,
+    observed_count: int,
+    summed_row_limit: int | None = None,
+) -> str | None:
+    """Return a caveat when pre-sum promotion may round values or sums >= 2**53."""
+    if _is_float_column(col) or _is_decimal_column(col):
+        return None
+    min_val = _bound_as_exact_int(col.statistics.minimum)
+    max_val = _bound_as_exact_int(col.statistics.maximum)
+    if (min_val is not None and min_val <= -_FLOAT64_EXACT_INT_LIMIT) or (
+        max_val is not None and max_val >= _FLOAT64_EXACT_INT_LIMIT
+    ):
+        return (
+            f"{col.name} includes integers of magnitude >= 2^53; on engines that "
+            "evaluate 1.0 * integer as float64 (such as SQLite), pre-sum float64 "
+            "promotion avoids integer overflow but can round low-order bits, "
+            "especially when large positive and negative values nearly cancel."
+        )
+    row_limit = max(observed_count if summed_row_limit is None else summed_row_limit, 0)
+    if row_limit <= 1:
+        return None
+    if col.statistics.negative_count is None:
+        pos_limit = neg_limit = row_limit
+    else:
+        zero_count = col.statistics.zero_count or 0
+        raw_pos = max(observed_count - col.statistics.negative_count - zero_count, 0)
+        pos_limit = min(row_limit, raw_pos)
+        neg_limit = min(row_limit, col.statistics.negative_count)
+    pos_sum_bound = pos_limit * max_val if max_val is not None and max_val > 0 else 0
+    neg_sum_bound = neg_limit * (-min_val) if min_val is not None and min_val < 0 else 0
+    if (
+        pos_sum_bound >= _FLOAT64_EXACT_INT_LIMIT
+        or neg_sum_bound >= _FLOAT64_EXACT_INT_LIMIT
+    ):
+        return (
+            f"{col.name} partial sums can reach magnitude >= 2^53; on engines that "
+            "evaluate 1.0 * integer as float64 (such as SQLite), pre-sum float64 "
+            "promotion avoids integer overflow but running sums can lose low-order "
+            "integer precision, especially when large positive and negative values "
+            "nearly cancel."
+        )
+    return None
+
+
+def _sql_per_entity_sum_numerator(
+    col: ColumnContext,
+    expr: str | None = None,
+    *,
+    filter_col: str | None = None,
+) -> str:
+    """Promote integer inputs before SUM in per-entity averages to avoid overflow.
+
+    Early ``1.0 *`` promotion prevents 64-bit integer accumulator overflow on
+    engines such as SQLite and SQL Server. On engines that evaluate
+    ``1.0 * integer`` in IEEE-754 float64 (such as SQLite), magnitudes or partial
+    sums reaching ``2**53`` can lose low-order bits before division. Engines
+    using exact numeric arithmetic (PostgreSQL, DuckDB, MySQL, Snowflake, and
+    SQL Server) keep exact integer summation subject to their division scale
+    rules.
+    """
+    target = expr if expr is not None else _sql_col(col.name)
+    is_float = _is_float_column(col)
+    is_decimal = not is_float and _is_decimal_column(col)
+    value_expr = target if (is_float or is_decimal) else f"1.0 * {target}"
+    inner = (
+        f"CASE WHEN {filter_col} IS NOT NULL THEN {value_expr} END"
+        if filter_col is not None
+        else value_expr
+    )
+    return f"1.0 * SUM({inner})" if is_decimal else f"SUM({inner})"
 
 
 def _is_additive_measure(col: ColumnContext) -> bool:
@@ -582,6 +684,7 @@ def _infer_measure_totals(
     grain_cols: set[str],
     constant_measures: frozenset[tuple[str, str]],
     unverified_measures: Mapping[str, str],
+    grain_is_unknown: bool,
     row_count: int,
     has_duplicate_rows: bool,
 ) -> list[_Candidate]:
@@ -647,11 +750,14 @@ def _infer_measure_totals(
             sql = f"SUM({_sql_col(m_col.name)})"
             rationale = f"Sums additive measure {m_col.name} across observed rows."
             skip_reason = unverified_measures.get(m_col.name)
-            caveats = (
-                _merge_caveats(base_caveats, _unchecked_grain_caveat(m_col, skip_reason))
-                if skip_reason is not None
-                else base_caveats
-            )
+            caveats = base_caveats
+            if skip_reason is not None:
+                caveats = _merge_caveats(caveats, _unchecked_grain_caveat(m_col, skip_reason))
+            if grain_is_unknown:
+                caveats = _merge_caveats(
+                    caveats,
+                    f"{m_col.name} total is conditional: confirm that each row represents a disjoint observation before summing, because observation grain is unknown.",
+                )
             columns = (m_col.name,)
         priority_tier = 1 if named_measure else 2
         results.append(
@@ -684,6 +790,7 @@ def _infer_measure_per_entity(
     constant_measures: frozenset[tuple[str, str]],
     entity_determinants: frozenset[tuple[str, str]],
     unverified_measures: Mapping[str, str],
+    entities_without_measure: Mapping[tuple[str, str], int],
     row_count: int,
     has_duplicate_rows: bool,
 ) -> list[_Candidate]:
@@ -791,11 +898,7 @@ def _infer_measure_per_entity(
                 det_sql = _sql_col(det_col.name)
                 m_sql = _sql_col(m_col.name)
                 id_sql = _sql_col(id_col.name)
-                sum_expr = (
-                    "SUM(measure_value)"
-                    if _is_float_column(m_col)
-                    else "1.0 * SUM(measure_value)"
-                )
+                sum_expr = _sql_per_entity_sum_numerator(m_col, "measure_value")
                 if det_col.name == id_col.name:
                     sql = (
                         f"WITH {alias} AS (SELECT {det_sql}, MAX({m_sql}) AS measure_value "
@@ -856,11 +959,7 @@ def _infer_measure_per_entity(
                 m_sql = _sql_col(m_col.name)
                 per_entity_caveats: list[str] = []
                 if id_col.statistics.missing_count > 0:
-                    sum_expr = (
-                        f"SUM(CASE WHEN {id_sql} IS NOT NULL THEN {m_sql} END)"
-                        if _is_float_column(m_col)
-                        else f"1.0 * SUM(CASE WHEN {id_sql} IS NOT NULL THEN {m_sql} END)"
-                    )
+                    sum_expr = _sql_per_entity_sum_numerator(m_col, filter_col=id_sql)
                     sql = f"{sum_expr} / NULLIF(COUNT(DISTINCT {id_sql}), 0)"
                     rationale = (
                         f"Computes total {m_col.name} per distinct {id_col.name}, "
@@ -873,7 +972,7 @@ def _infer_measure_per_entity(
                         f"(even when the missing rate is below any general warning threshold)."
                     )
                 else:
-                    sql = f"{_sql_sum_numerator(m_col)} / NULLIF(COUNT(DISTINCT {id_sql}), 0)"
+                    sql = f"{_sql_per_entity_sum_numerator(m_col)} / NULLIF(COUNT(DISTINCT {id_sql}), 0)"
                     rationale = (
                         f"Computes total {m_col.name} per distinct {id_col.name} "
                         "using NULLIF to avoid division by zero."
@@ -882,6 +981,26 @@ def _infer_measure_per_entity(
                 if skip_reason is not None:
                     per_entity_caveats.append(_unchecked_grain_caveat(m_col, skip_reason))
                 caveats = _merge_caveats(base_caveats, *per_entity_caveats)
+
+            missing_entities = entities_without_measure.get((id_col.name, m_col.name))
+            if missing_entities:
+                caveats = _merge_caveats(
+                    caveats,
+                    f"The denominator counts all distinct {id_col.name} values, including "
+                    f"{missing_entities:,} with no observed {m_col.name} on their rows.",
+                )
+            summed_row_limit = (
+                min(m_observed, det_col.statistics.distinct_count)
+                if det_col is not None
+                else m_observed
+            )
+            promotion_caveat = _large_integer_promotion_caveat(
+                m_col,
+                observed_count=m_observed,
+                summed_row_limit=summed_row_limit,
+            )
+            if promotion_caveat is not None:
+                caveats = _merge_caveats(caveats, promotion_caveat)
 
             # The deduplicated branches above group by ``det_col``, so its name
             # must be advertised alongside the measure and entity columns.
@@ -1305,6 +1424,7 @@ def infer_metrics(
     unchecked_measures: Sequence[tuple[str, str]] = (),
     has_unsupported_repeating_id: bool = False,
     measure_pair_counts: Sequence[tuple[str, str, int]] = (),
+    entities_without_measure: Sequence[tuple[str, str, int]] = (),
 ) -> tuple[MetricDefinition, ...]:
     """Infer conservative, evidence-backed analytical metric definitions.
 
@@ -1348,6 +1468,7 @@ def infer_metrics(
         if col.statistics.distinct_count < _observed_count(col, row_count)
     }
     measure_names = {col.name for col in additive_measures}
+    unknown_grain = grain is None or grain.status == "undetermined"
     effective_constant_measures = set(entity_constant_measures)
     effective_determinants = set(entity_determinants)
     for rel in relationships:
@@ -1399,6 +1520,7 @@ def infer_metrics(
             grain_cols=grain_cols,
             constant_measures=frozen_constant_measures,
             unverified_measures=unverified_measures,
+            grain_is_unknown=unknown_grain,
             row_count=row_count,
             has_duplicate_rows=has_duplicate_rows,
         ),
@@ -1412,6 +1534,9 @@ def infer_metrics(
             constant_measures=frozen_constant_measures,
             entity_determinants=frozen_determinants,
             unverified_measures=unverified_measures,
+            entities_without_measure={
+                (entity, measure): count for entity, measure, count in entities_without_measure
+            },
             row_count=row_count,
             has_duplicate_rows=has_duplicate_rows,
         ),

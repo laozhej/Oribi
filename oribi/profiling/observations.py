@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from decimal import Decimal
+from functools import cached_property
 from importlib import import_module
 from numbers import Integral
 from typing import TYPE_CHECKING, Any
@@ -31,6 +32,14 @@ class ColumnObservation:
     fallback_counts: tuple[pd.Series, bool] | None = None
     is_decimal: bool = False
     is_float: bool = False
+    finite_count: int = 0
+
+    @cached_property
+    def positive_whole_counts(self) -> bool:
+        """Check a declared count column once, using its original numeric values."""
+        return 0 < self.finite_count == len(self.series) and all(
+            value > 0 and value == int(value) for value in self.series
+        )
 
 
 def _has_decimal_and_integer_values(values: pd.Series) -> bool:

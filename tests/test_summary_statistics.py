@@ -1,0 +1,190 @@
+import pandas as pd
+import pytest
+
+from oribi import inspect
+
+
+def _districts():
+    return pd.DataFrame({
+        "district": ["A", "B", "C"],
+        "household_count": [10, 100, 1000],
+        "mean_income": [10.5, 20.5, 100.5],
+        "revenue": [250., 400., 750.],
+    })
+
+
+def _declare_mean(frame, **changes):
+    frame.attrs["oribi_summary_statistics"] = {
+        "mean_income": {
+            "statistic": "mean", "comparable": True,
+            "partition_by": "district", "count": "household_count", **changes,
+        }
+    }
+
+
+def _operations(context, name):
+    return {rec.operation: rec for rec in context.get_column(name).recommendations}
+
+
+def test_neighboring_count_does_not_establish_a_pooled_mean():
+    context = inspect(_districts())
+    ops = _operations(context, "mean_income")
+    assert ops["SUM"].disposition == "not_applicable"
+    assert ops["MEAN"].disposition == "caution"
+    assert "each group equally" in ops["MEAN"].rationale
+    assert "WEIGHTED MEAN" not in ops
+    assert all("mean_income" not in metric.columns for metric in context.metrics)
+    assert _operations(context, "revenue")["SUM"].disposition == "recommended"
+    assert any(metric.name == "total_revenue" for metric in context.metrics)
+
+
+def test_numeric_signal_mean_is_evidence_even_with_whole_valued_readings():
+    context = inspect(pd.DataFrame({"sensor_signal_mean": [2., 4., 8.]}))
+    ops = _operations(context, "sensor_signal_mean")
+    assert ops["SUM"].disposition == "not_applicable"
+    assert ops["MEAN"].disposition == "caution"
+    assert "WEIGHTED MEAN" not in ops
+
+
+def test_declared_disjoint_groups_and_counts_support_a_pooled_mean():
+    households = pd.DataFrame({
+        "district": ["A"] * 10 + ["B"] * 100 + ["C"] * 1000 + ["B"],
+        "income": [10., 11.] * 5 + [20., 21.] * 50 + [100., 101.] * 500 + [None],
+    })
+    frame = households.groupby("district", as_index=False).agg(
+        mean_income=("income", "mean"), household_count=("income", "count"),
+        resident_count=("income", "size"),
+    )
+    _declare_mean(frame)
+    context = inspect(frame)
+    ops = _operations(context, "mean_income")
+    pooled = ops["WEIGHTED MEAN"]
+    assert pooled.disposition == "recommended"
+    evidence = next(e for e in pooled.evidence if e.code == "pooled_mean_inputs")
+    counts = frame[evidence.details["count_column"]]
+    assert evidence.details["partition_by"] == "district"
+    assert evidence.details["group_count"] == 3
+    income = frame["mean_income"]
+    assert income.mean() == pytest.approx(43.8333333)
+    assert (income * counts).sum() / counts.sum() == pytest.approx(households.income.mean())
+    assert households.income.mean() == pytest.approx(92.48198198)
+    assert ops["SUM"].disposition == "not_applicable"
+    for report in (context.to_markdown(), context.to_context(max_chars=20000)):
+        assert "WEIGHTED MEAN" in report and pooled.rationale in report
+        assert "each group equally" in report
+    # The district population includes a household with missing income.
+    # It cannot replace the missing denominator for the income means.
+    assert frame.resident_count.sum() == counts.sum() + 1
+    missing_counts = inspect(frame.drop(columns="household_count"))
+    assert "WEIGHTED MEAN" not in _operations(missing_counts, "mean_income")
+
+
+@pytest.mark.parametrize("changes", [
+    {"count": "visitor_count"}, {"count": "mean_income"}, {"count": "district"},
+    {"partition_by": None}, {"partition_by": "household_count"}, {"comparable": False},
+])
+def test_incomplete_or_incompatible_declarations_do_not_enable_pooling(changes):
+    frame = _districts()
+    _declare_mean(frame, **changes)
+    assert "WEIGHTED MEAN" not in _operations(inspect(frame), "mean_income")
+
+
+def test_distinct_labels_can_still_cover_overlapping_populations():
+    # The second household belongs to both groups.
+    income = pd.Series([0., 30., 60., 90.])
+    groups = [income.iloc[:2], income.iloc[1:]]
+    frame = pd.DataFrame({
+        "district": ["A", "B"], "household_count": [len(g) for g in groups],
+        "mean_income": [g.mean() for g in groups],
+    })
+    _declare_mean(frame, partition_by=None)
+    assert (frame.mean_income * frame.household_count).sum() / frame.household_count.sum() == 42
+    assert income.mean() == 45
+    assert "WEIGHTED MEAN" not in _operations(inspect(frame), "mean_income")
+
+
+@pytest.mark.parametrize("metadata", [
+    ["mean_income"], {"mean_income": "mean"}, {"mean_income": {"statistic": ["mean"]}},
+])
+def test_unrecognized_metadata_leaves_name_based_guidance(metadata):
+    frame = _districts()
+    frame.attrs["oribi_summary_statistics"] = metadata
+    ops = _operations(inspect(frame), "mean_income")
+    assert ops["SUM"].disposition == "not_applicable"
+    assert "WEIGHTED MEAN" not in ops
+
+
+@pytest.mark.parametrize(("column", "values"), [
+    ("district", ["A", "A", "C"]), ("district", ["A", None, "C"]),
+    ("household_count", [10, None, 1000]), ("household_count", [10, -1, 1000]),
+    ("household_count", [10, 0, 1000]), ("household_count", [10, 2.5, 1000]),
+    ("household_count", [10, float("inf"), 1000]), ("household_count", [True, False, True]),
+    ("mean_income", [10.5, None, 100.5]), ("mean_income", [10.5, float("inf"), 100.5]),
+])
+def test_observed_groups_and_counts_must_support_the_declaration(column, values):
+    frame = _districts()
+    frame[column] = values
+    _declare_mean(frame)
+    assert "WEIGHTED MEAN" not in _operations(inspect(frame), "mean_income")
+
+
+@pytest.mark.parametrize(("name", "statistic"), [
+    ("housing_median_age", "median"), ("median_house_value", "median"),
+    ("latency_p95", "percentile"), ("95th_percentile_latency", "percentile"),
+])
+def test_quantiles_describe_groups_and_do_not_pool_even_with_counts(name, statistic):
+    # Each group consists of identical observations. The largest group
+    # determines both quantiles in the underlying population.
+    frame = _districts().rename(columns={"mean_income": name})
+    frame[name] = [10, 20, 100]
+    context = inspect(frame)
+    column = context.get_column(name)
+    assert column.semantic.role == "measure"
+    evidence = next(e for e in column.semantic.evidence if e.code == "summary_statistic")
+    assert evidence.details["statistic"] == statistic
+    assert evidence.details["declared"] is False
+    ops = _operations(context, name)
+    assert ops["SUM"].disposition == "not_applicable"
+    assert all(rec.disposition != "recommended" for rec in ops.values())
+    q = .5 if statistic == "median" else .95
+    assert frame[name].quantile(q) == pytest.approx(20 if statistic == "median" else 92)
+    assert frame[name].repeat(frame["household_count"]).quantile(q) == 100
+    for report in (context.to_markdown(), context.to_context(max_chars=20000)):
+        assert "underlying observations or their distributions" in report
+    frame.attrs["oribi_summary_statistics"] = {
+        name: {"statistic": statistic, "comparable": True,
+               "partition_by": "district", "count": "household_count"}
+    }
+    assert all(r.disposition != "recommended" for r in _operations(inspect(frame), name).values())
+
+
+@pytest.mark.parametrize(("statistic", "operation"), [("min", "MIN"), ("max", "MAX")])
+def test_only_the_matching_extremum_pools_for_comparable_groups(statistic, operation):
+    source = pd.Series([12, 15, 11])
+    frame = pd.DataFrame({"reading": [group.agg(statistic) for group in (source[:2], source[1:])]})
+    by_name = inspect(frame.rename(columns={"reading": f"income_{statistic}"}))
+    assert _operations(by_name, f"income_{statistic}")["SUM"].disposition == "not_applicable"
+    spec = {"statistic": statistic}
+    frame.attrs["oribi_summary_statistics"] = {"reading": spec}
+    ops = _operations(inspect(frame), "reading")
+    assert ops["SUM"].disposition == "not_applicable"
+    assert all(r.disposition != "recommended" for r in ops.values())
+    # Overlap does not affect the minimum of minima or the maximum of maxima.
+    spec["comparable"] = True
+    ops = _operations(inspect(frame), "reading")
+    assert [op for op, r in ops.items() if r.disposition == "recommended"] == [operation]
+    assert frame.reading.agg(operation.lower()) == source.agg(statistic)
+
+
+def test_ordinal_labels_and_unrelated_words_are_not_summary_statistics():
+    frame = pd.DataFrame({
+        "amount_percentile": [10, 20, 35], "median_income_band": [1, 1, 2],
+        "mean_income_id": [101, 102, 103], "meaningful_revenue": [10.5, 20.5, 30.5],
+        "duration_min": [1.5, 2.5, 3.5], "revenue_by_mean_age": [2.5, 4.5, 7.5],
+        "revenue_above_mean": [7.5, 9.5, 11.5],
+    })
+    context = inspect(frame)
+    for col in context.columns:
+        assert all(e.code != "summary_statistic" for e in col.semantic.evidence)
+    for name in ("meaningful_revenue", "revenue_by_mean_age", "revenue_above_mean"):
+        assert _operations(context, name)["SUM"].disposition == "recommended"

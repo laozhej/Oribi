@@ -10,13 +10,19 @@ All notable changes to Oribi are recorded here.
 
 ### Fixed
 
+- Promote integer inputs before `SUM()` (`SUM(1.0 * ...)`) in inferred per-entity averages to avoid SQLite 64-bit integer overflow, and document plus disclose via caveat the `2**53` float64 precision trade-off when values or partial sums reach `2**53` on float64 engines such as SQLite. (#241)
+
+- Withhold additive totals for inferred or declared group statistics. Qualify descriptive group averages and recommend pooled means or extrema when supported by the source metadata and observed inputs. (#295)
+
 - Recognize object-backed Python and pandas timedeltas as durations, including columns with missing values, and exclude them from identifier guidance, entity metrics, and key inference like native timedeltas. (#272)
+
+- Disclose when a per-entity average counts identifiers with no observed measure on their rows. (#271)
 
 - Keep repeated Arrow-backed decimal amounts eligible for measure inference and total recommendations, matching object-backed Decimal amounts. (#276)
 
 - Preserve temporal roles for Python date objects under ID-like column names without changing object storage or creating entity keys. (#273)
 
-- Name refund-only per-order metrics after their refund component while preserving refund totals and revenue-based average order value. (#277)
+- Preserve numeric matrix samples as nested lists in opt-in dictionary and JSON exports, including single-element matrices and non-finite values normalized to null. (#274)
 
 - Withhold temporal-gap warnings when repeated event timestamps dominate cadence evidence, while keeping shared-gap detection for aligned panels. (#261)
 
@@ -29,6 +35,8 @@ All notable changes to Oribi are recorded here.
 - Withhold additive totals for power-factor columns and qualify simple averages as descriptive interval means. (#258)
 
 - Name freight, shipping, and postage averages per order after the component (for example `freight_value_per_order`) instead of the generic `average_order_value`; explicit order revenue still qualifies. (#257)
+
+- Name refund-only per-order metrics after their refund component while preserving refund totals and revenue-based average order value. (#277)
 
 - Withhold row-level measure ratios with no paired observations, preserve standalone totals, and distinguish skipped pair checks from measured zero overlap. (#240)
 

@@ -1,5 +1,6 @@
 """Candidate-key collection and separate grain selection."""
 
+import re
 from collections.abc import Mapping
 from itertools import combinations
 
@@ -13,6 +14,10 @@ _MAX_SINGLE_MISSING_RATE = 0.02
 _MIN_COMPOSITE_UNIQUENESS = 0.95
 _SINGLE_KEY_ROLES = {"identifier", "dimension", "categorical", "boolean", "text", "unknown"}
 _COMPOSITE_ROLES = _SINGLE_KEY_ROLES | {"temporal"}
+_ROW_POSITION_NAME = re.compile(
+    r"index|level_[0-9]+|unnamed: [0-9]+|__index_level_[0-9]+__|row[ _-]?(?:id|num|number|no|index)",
+    re.IGNORECASE,
+)
 
 
 def detect_candidate_keys(
@@ -164,6 +169,20 @@ def select_grain(
     return GrainContext("estimated", label, best.columns, best.confidence, best.evidence)
 
 
+def _is_row_position(series: pd.Series, stats: StatisticsContext) -> bool:
+    """Test whether a verified single key enumerates the zero- or one-based row positions."""
+    # For distinct integers, these endpoints certify the entire range even after a shuffle.
+    return (
+        _ROW_POSITION_NAME.fullmatch(str(series.name)) is not None
+        and stats.minimum in (0, 1)
+        and stats.maximum == int(stats.minimum) + len(series) - 1
+        and (
+            pd.api.types.is_integer_dtype(series.dtype)
+            or pd.api.types.infer_dtype(series, skipna=False) == "integer"
+        )
+    )
+
+
 def detect_keys(
     frame: pd.DataFrame,
     names: list[str],
@@ -181,6 +200,12 @@ def detect_keys(
         exact_distinct=exact_distinct,
     )
     row_count = len(frame)
+    row_positions = {
+        key.columns[0] for key in candidates
+        if key.kind == "single" and key.verified_unique
+        and _is_row_position(frame[key.columns[0]], stats[key.columns[0]])
+    }
+    grain_candidates = tuple(key for key in candidates if row_positions.isdisjoint(key.columns))
     unique_timestamps = sorted(
         name for name in names
         if roles.get(name) == "temporal"
@@ -191,13 +216,13 @@ def detect_keys(
     )
     if row_count and len(unique_timestamps) > 1:
         return candidates, _resolve_temporal_ambiguity(
-            candidates, roles, stats, row_count, unique_timestamps,
+            grain_candidates, roles, stats, row_count, unique_timestamps,
         )
 
     # Retain redundant pairs as diagnostics, but a unique native timestamp
     # does not need another column to establish the preferred grain.
     preferred_candidates = tuple(
-        candidate for candidate in candidates
+        candidate for candidate in grain_candidates
         if candidate.kind != "composite"
         or not any(name in unique_timestamps for name in candidate.columns)
     )
@@ -255,9 +280,9 @@ def detect_keys(
                 ),),
             )
         else:
-            grain = _undetermined_grain(frame, max_exact_rows, bool(candidates))
+            grain = _undetermined_grain(frame, max_exact_rows, bool(grain_candidates), row_positions)
     else:
-        grain = _undetermined_grain(frame, max_exact_rows, bool(candidates))
+        grain = _undetermined_grain(frame, max_exact_rows, bool(grain_candidates), row_positions)
     return candidates, grain
 
 
@@ -294,16 +319,26 @@ def _resolve_temporal_ambiguity(
     )
 
 
-def _undetermined_grain(frame: pd.DataFrame, max_exact_rows: int, approximate: bool = False) -> GrainContext:
+def _undetermined_grain(
+    frame: pd.DataFrame, max_exact_rows: int, approximate: bool, row_positions: set[str],
+) -> GrainContext:
     row_count = len(frame)
-    code = "key_search_bounded" if row_count > max_exact_rows else ("approximate_keys_only" if approximate else "no_strong_key")
-    message = (
-        "Composite key search was skipped because the DataFrame exceeds max_exact_rows"
-        if row_count > max_exact_rows
-        else ("Near-unique candidates have observed collisions or missing values" if approximate
-              else "No single column or tested column pair was sufficiently unique")
-    )
-    return GrainContext(
-        "undetermined", None, (), 0.0,
-        (Evidence(code, message, {"row_count": row_count, "max_exact_rows": max_exact_rows}),),
-    )
+    details = {"row_count": row_count, "max_exact_rows": max_exact_rows}
+    evidence: list[Evidence] = []
+    if row_count > max_exact_rows:
+        evidence.append(Evidence(
+            "key_search_bounded", "Composite key search was skipped because the DataFrame exceeds max_exact_rows",
+            details,
+        ))
+    elif approximate:
+        evidence.append(Evidence(
+            "approximate_keys_only", "Near-unique candidates have observed collisions or missing values", details,
+        ))
+    if row_positions:
+        evidence.append(Evidence(
+            "positional_keys_only", "Row positions distinguish records without identifying what they represent",
+            {"columns": sorted(row_positions), "row_count": row_count},
+        ))
+    if not evidence:
+        evidence.append(Evidence("no_strong_key", "No single column or tested column pair was sufficiently unique", details))
+    return GrainContext("undetermined", None, (), 0.0, tuple(evidence))

@@ -110,7 +110,7 @@ def test_mixed_objects_are_classified_the_same_above_limit_in_any_order():
 
 
 def test_exact_row_limit_is_reported_even_when_grain_is_inferred():
-    frame = pd.DataFrame({"row_id": range(4), "amount": [1.5, 2.0, 3.0, 4.0]})
+    frame = pd.DataFrame({"row_id": range(100, 104), "amount": [1.5, 2.0, 3.0, 4.0]})
     at_limit = inspect(frame, options=ProfileOptions(max_exact_rows=4))
     disabled = inspect(frame, options=ProfileOptions(max_exact_rows=4, include_quantiles=False))
     above = inspect(frame, options=ProfileOptions(max_exact_rows=3))
@@ -194,7 +194,7 @@ def test_incomplete_or_conflicting_dependencies_are_approximate(unmatched):
 def test_integrated_findings_across_renderers_and_row_orders():
     secret = "private-constant-value"
     frame = pd.DataFrame({
-        "row_id": range(20),
+        "row_id": range(100, 120),
         "batch": pd.Categorical([secret] * 19 + ["other"], categories=[secret, "other", "unused"]),
         "logged": ["2026-01-01", "2026-01-02"] * 10,
         "amount": [20.5, None, None, None, 10.0] * 4,
