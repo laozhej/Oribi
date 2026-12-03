@@ -65,6 +65,34 @@ Columns named as geographic coordinates (`latitude`, `longitude`, `lat`, `lon`, 
 
 Columns whose names end in `temperature`, optionally followed by a unit (for example `air_temperature`, `temperature_f`, or `Temperature(°C)`), receive no additive total and no negative-value caution, because summed readings are not a meaningful temperature and readings below zero are expected. Mean, median, and range guidance still applies. Abbreviations such as `temp` are ambiguous and are not matched. Confirm the meaning, since this is also a name-based hint.
 
+### When each row already summarizes a group
+
+For numeric columns such as `mean_income`, `housing_median_age`, or `latency_p95`, `inspect()` records the likely statistic in `column.semantic.evidence` and withholds additive totals. The average of district means gives each district equal weight. A median of district medians describes a typical district. Recovering a population median or percentile generally requires the underlying observations or their distributions.
+
+To request a pooled mean when the source establishes the population and units, attach its metadata before calling `inspect()`. In this example, each household contributes one income observation to exactly one district.
+
+```python
+districts = pd.DataFrame({
+    "district": ["A", "B", "C"],
+    "household_count": [10, 100, 1000],
+    "mean_income": [10.5, 20.5, 100.5],
+})
+districts.attrs["oribi_summary_statistics"] = {
+    "mean_income": {
+        "statistic": "mean",
+        "comparable": True,
+        "partition_by": "district",
+        "count": "household_count",
+    }
+}
+income = inspect(districts).get_column("mean_income")
+weighted = next(r for r in income.recommendations if r.operation == "WEIGHTED MEAN")
+```
+
+`comparable=True` declares that every row uses the same measure definition and units. `partition_by` names the column whose groups the source declares disjoint, and `count` names the denominator actually used for each arithmetic mean. Oribi checks for one row per group, finite means, and complete positive whole counts. With those inputs, `sum(mean × count) / sum(count)` gives **92.48** across households. The simple average across the three districts is **43.83**. Rounding the source means limits the precision of the pooled result. Distinct district labels and a nearby count column alone leave pooling unresolved.
+
+Supported `statistic` values are `mean`, `median`, `percentile`, `min`, and `max`. Comparable group minima and maxima with complete finite values support the matching bound across the represented groups, even when populations overlap. For unfamiliar numeric column names, the same metadata can identify the statistic. The source supplies the population definitions and units.
+
 ## Choose an output format
 
 A `DatasetContext` can be rendered for different uses:
@@ -139,11 +167,13 @@ Oribi uses deterministic heuristics based on observed values, data types, and su
 
 - A candidate key with `verified_unique=True` has no observed collisions or null components. Approximate candidates can have collisions or missing values. For composite candidates, distinct pairs and collisions count only rows with both components present; uniqueness is the number of distinct complete pairs divided by all rows. A verified candidate still needs domain validation before it can be used as a business key.
 - A likely grain describes a pattern in the observed rows. It can remain undetermined when the evidence is weak or ambiguous.
+- Oribi treats an index-like name such as `Unnamed: 0`, `index`, or `row_id` and a complete zero- or one-based integer range as evidence of row numbering. The column remains a verified candidate key. Grain stays undetermined unless other columns provide independent evidence. A sequential business identifier such as `order_id` can still establish grain.
 - Composite keys containing an independently unique native timestamp remain available as diagnostics, but do not displace that timestamp as the grain. Verified identifiers retain priority, and multiple independent unique timestamps can leave the grain ambiguous.
 - A relationship within one DataFrame does not prove that a join to another table is valid or safe.
 - An exact functional dependency points from the determining column to the dependent column. Its `mapping_cardinality` distinguishes many-to-one from one-to-one. One-to-many links point from group to entity and require a verified entity key. Mapping coverage is the fraction of observed determinant values with exactly one partner. For one-to-many links the entity is the determinant, so coverage is measured from the target back to the source. Missing pairs or conflicting partners cannot establish an exact dependency.
 - Confidence scores describe heuristic strength. They are not calibrated probabilities. Directional mapping repetition and generalization support count complete source-target pairs before deduplication; rows missing either value do not add support. Mapping coverage still uses all observed determinant values, and paired/missing row counts remain available separately.
 - Row-level measure ratios are withheld when their measures have no jointly observed rows; standalone totals remain available. Positive paired counts appear in metric evidence without changing the aggregate SQL to filter individual rows. Pair checks use the metric-grain scan's row and additive-column limits. An unchecked pair gets an explicit caveat rather than a zero count. Ratios deduplicated at an entity grain retain their grain-specific interpretation.
+- Inferred per-entity averages for integer measures promote each input with `1.0 *` before `SUM()` (`SUM(1.0 * ...)`) so engines with 64-bit integer accumulators such as SQLite do not overflow when an intermediate sum exceeds signed 64-bit bounds. On engines that evaluate `1.0 * integer` in IEEE-754 `float64` (such as SQLite), conversion and running sums are exact up to `2**53`, while values or intermediate partial sums reaching `2**53` (for example `[2**62 + 1, -(2**62)]` or below-`2**53` inputs whose running sum crosses `2**53` on SQLite < 3.43) can lose low-order residual precision when opposite-sign values nearly cancel and produce an explicit metric caveat. Engines that evaluate `1.0 * integer` as exact `DECIMAL`/`NUMERIC` (such as PostgreSQL, DuckDB, MySQL, Snowflake, and SQL Server) preserve exact integer summation, subject to each dialect's division precision/scale rules (for example, SQL Server's `SUM(numeric)` returns `decimal(38, s)`, yielding `decimal(38, 6)` after division). Standalone `SUM()` totals and `Decimal` measures retain their existing SQL.
 
 Use the profile as evidence for further analysis, and check whether each inference fits the dataset's actual domain. For a runnable Python example that inspects `context.candidate_keys` (`columns` and `verified_unique`) alongside `context.grain`, see [examples/quickstart.py](examples/quickstart.py) (`python -m examples.quickstart`).
 

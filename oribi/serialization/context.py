@@ -300,6 +300,8 @@ def _metric_lines(context: Any) -> list[_ContextLine]:
             c == dedup_caveat
             or "was not checked for repeated higher-grain values" in c
             or "could not be checked for repeated higher-grain values" in c
+            or "confirm that each row represents a disjoint observation" in c
+            or "pre-sum float64 promotion" in c
             or c.startswith("Paired observation coverage for ")
         )]
         for caveat in required_caveats:
@@ -416,7 +418,7 @@ def to_context(context: Any, *, max_chars: int = 8000, include_values: bool = Fa
         fields.append(stats)
         operations = _format_aggregations(rec.operation for rec in aggregations)
         conditions = aggregation_conditions(aggregations, col.semantic.role)
-        aggregation_line = f"Aggregations: {operations}{conditions}"
+        aggregation_line = f"Aggregations: {operations}{' '.join(conditions.splitlines())}"
         agg_basis = list(dict.fromkeys(
             " ".join(evidence.statement.split())
             for rec in aggregations for evidence in rec.evidence

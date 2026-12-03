@@ -799,7 +799,7 @@ def test_summary_reports_estimated_grain_for_empty_column_name():
 
 
 def test_summary_distinguishes_named_and_undetermined_grain():
-    named = inspect(pd.DataFrame({"row_id": [1, 2, 3, 4]}))
+    named = inspect(pd.DataFrame({"row_id": [10, 20, 30, 40]}))
     undetermined = inspect(pd.DataFrame({"region": ["east", "east", "west", "west"]}))
 
     assert "Likely grain: row_id (confidence " in named.summary()
@@ -807,7 +807,7 @@ def test_summary_distinguishes_named_and_undetermined_grain():
 
 
 def test_summary_reports_undetermined_grain_when_estimated_label_is_missing():
-    context = inspect(pd.DataFrame({"row_id": [1, 2, 3, 4]}))
+    context = inspect(pd.DataFrame({"row_id": [10, 20, 30, 40]}))
     assert context.grain is not None
     assert context.grain.status == "estimated"
     assert context.grain.columns == ("row_id",)
@@ -903,6 +903,21 @@ def _strict_json_loads(payload: str):
 def test_structured_samples_preserve_numeric_vector_shape(sample, expected):
     context = inspect(pd.DataFrame({"payload": [sample]}))
 
+    exported = context.to_dict(include_values=True)
+    assert exported["columns"][0]["statistics"]["top_values"] == [[expected, 1]]
+    assert _strict_json_loads(context.to_json(include_values=True)) == exported
+    assert context.to_dict()["columns"][0]["statistics"]["top_values"] == []
+    assert _strict_json_loads(context.to_json()) == context.to_dict()
+
+
+@pytest.mark.parametrize("sample,expected", [
+    ([np.array([[1, 2], [3, 4]]), np.array([[7]])], [[[1, 2], [3, 4]], [[7]]]),
+    (np.array([[np.nan, np.inf], [-np.inf, 1.5]]), [[None, None], [None, 1.5]]),
+    (np.empty((2, 0), dtype=float), [[], []]),
+    (np.array([[2**64 - 1]], dtype=np.uint64), [[2**64 - 1]]),
+])
+def test_structured_samples_preserve_numeric_matrix_shape(sample, expected):
+    context = inspect(pd.DataFrame({"payload": [sample]}))
     exported = context.to_dict(include_values=True)
     assert exported["columns"][0]["statistics"]["top_values"] == [[expected, 1]]
     assert _strict_json_loads(context.to_json(include_values=True)) == exported

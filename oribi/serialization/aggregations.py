@@ -8,6 +8,9 @@ from ..models.evidence import Recommendation
 def aggregation_conditions(recommendations: Iterable[Recommendation], role: str) -> str:
     conditions = []
     for rec in recommendations:
+        if any(e.code == "summary_statistic" for e in rec.evidence):
+            conditions.append(rec.rationale)
+            continue
         balance_snapshot = any(e.code == "name_balance_snapshot_hint" for e in rec.evidence)
         if rec.operation == "SUM" and role == "measure":
             conditions.append("SUM across entities only at a common as-of time" if balance_snapshot else "SUM only for additive quantities")

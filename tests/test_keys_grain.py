@@ -54,6 +54,64 @@ def test_single_and_composite_candidates_are_both_retained():
     assert context.grain.columns == ("line_id",)
 
 
+@pytest.mark.parametrize("name", ["Unnamed: 0", "index", "level_0", "row_id", "RowNumber"])
+@pytest.mark.parametrize("start", [0, 1])
+def test_exported_row_positions_remain_keys_without_establishing_grain(name, start):
+    positions = pd.Series([start + i for i in [2, 0, 3, 1]], dtype="Int64")
+    frame = pd.DataFrame({name: positions, "region": ["east", "west"] * 2})
+    context = inspect(frame)
+
+    assert [(key.columns, key.verified_unique) for key in context.candidate_keys] == [
+        ((name,), True),
+    ]
+    assert context.grain.status == "undetermined"
+    assert context.grain.columns == ()
+    evidence, = context.grain.evidence
+    assert evidence.code == "positional_keys_only"
+    assert tuple(evidence.details["columns"]) == (name,)
+    assert context.to_dict()["grain"]["evidence"][0]["code"] == evidence.code
+
+
+def test_exported_index_does_not_displace_business_keys():
+    frame = pd.DataFrame({
+        "row_id": range(4),
+        "store": ["east", "east", "west", "west"],
+        "sku": ["a", "b", "a", "b"],
+    })
+
+    composite = inspect(frame)
+    assert composite.grain.columns == ("sku", "store")
+    assert {key.columns for key in composite.candidate_keys if key.verified_unique} == {
+        ("row_id",), ("sku", "store"),
+    }
+    # A sequential business identifier still establishes grain.
+    assert inspect(frame.assign(shipment_id=range(1, 5))).grain.columns == ("shipment_id",)
+
+
+def test_row_position_alongside_native_timestamps():
+    dates = pd.date_range("2026-01-01", periods=4)
+    frame = pd.DataFrame({"row_id": range(4), "observed_at": dates})
+
+    assert inspect(frame).grain.columns == ("observed_at",)
+    ambiguous = inspect(frame.assign(received_at=dates + pd.Timedelta(hours=1)))
+    assert ambiguous.grain.status == "undetermined"
+    assert ambiguous.grain.evidence[0].code == "ambiguous_temporal_grain"
+
+
+def test_positional_evidence_is_retained_when_pair_search_is_bounded():
+    frame = pd.DataFrame({"index": range(4), "row_number": range(1, 5)})
+    grain = inspect(frame, options=ProfileOptions(max_exact_rows=3)).grain
+
+    assert grain.status == "undetermined"
+    assert [item.code for item in grain.evidence] == ["key_search_bounded", "positional_keys_only"]
+    assert tuple(grain.evidence[1].details["columns"]) == ("index", "row_number")
+
+
+@pytest.mark.parametrize("identifiers", [[0, 1, 3, 5], [0.0, 0.5, 2.5, 3.0], ["r1", "r2", "r3", "r4"]])
+def test_row_id_without_a_positional_range_can_establish_grain(identifiers):
+    assert inspect(pd.DataFrame({"row_id": identifiers})).grain.columns == ("row_id",)
+
+
 def test_composite_candidate_is_detected_without_single_key():
     frame = pd.DataFrame({
         "order_id": [1001, 1001, 1002, 1002],
